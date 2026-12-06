@@ -13,6 +13,6 @@ class OrderItem extends Model
 
     protected function casts(): array
     {
-        return ['quantity' => 'integer', 'price' => 'integer'];
+        return ['quantity' => 'integer', 'price' => 'integer', 'near_expiry' => 'boolean', 'best_before_on' => 'date:Y-m-d'];
     }
 }

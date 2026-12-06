@@ -21,6 +21,7 @@ class Organization extends Model
             'terminated_on' => 'date:Y-m-d',
             'banner_x' => 'float',
             'banner_y' => 'float',
+            'logistics_fee' => 'integer',
         ];
     }
 

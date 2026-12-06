@@ -7,6 +7,7 @@ use App\Models\Address;
 use App\Models\Crop;
 use App\Models\Feedback;
 use App\Models\HealthRun;
+use App\Models\IdentityVerification;
 use App\Models\Member;
 use App\Models\Order;
 use App\Models\OrderItem;
@@ -19,6 +20,7 @@ use App\Models\User;
 use App\Models\Warning;
 use Illuminate\Database\Eloquent\Builder as EloquentBuilder;
 use Illuminate\Database\Eloquent\Collection as EloquentCollection;
+use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 
@@ -46,6 +48,7 @@ class AppState
         $visible = Organization::select('id')->when(! $admin, fn ($q) => $q->where(fn ($w) => $w->whereIn('status', ['Active', 'Terminated'])->orWhere('id', $ownOrg ?? 0)));
         $orders = match (true) {
             $admin => Order::query(),
+            $ownOrg !== null && $buyer => Order::where(fn ($q) => $q->where('organization_id', $ownOrg)->orWhere('user_id', $viewer->id)),
             $ownOrg !== null => Order::where('organization_id', $ownOrg),
             $buyer => Order::where('user_id', $viewer->id),
             default => Order::whereRaw('1 = 0'),
@@ -56,6 +59,7 @@ class AppState
             'orgs' => Organization::orderBy('id'),
             'documents' => OrganizationDocument::orderBy('id')->when(! $admin, fn ($q) => $q->where('organization_id', $ownOrg ?? 0)),
             'people' => User::orderBy('id'),
+            'identities' => IdentityVerification::query()->when(! $admin, fn ($q) => $q->where('user_id', $viewer?->id ?? 0)),
             'memberCounts' => Member::selectRaw('organization_id, COUNT(*) AS n')->groupBy('organization_id'),
             'farmers' => Member::where('status', 'Active')->orderBy('id')->select(['organization_id', 'name', 'crops', 'area', 'joined']),
             'completed' => Order::where('status', 'Completed')->selectRaw('organization_id, COUNT(*) AS n')->groupBy('organization_id'),
@@ -85,19 +89,23 @@ class AppState
 
         // Put the related records back on their parents, as eager loading would have.
         $documents = $data['documents']->groupBy('organization_id');
-        $all = $data['orgs']->each(fn ($o) => $o->setRelation('documents', $documents[$o->id] ?? new EloquentCollection()));
+        $all = $data['orgs']->each(fn ($o) => $o->setRelation('documents', $documents[$o->id] ?? new EloquentCollection));
         $orgs = $all->filter(fn ($o) => $admin || $o->id === $ownOrg || in_array($o->status, ['Active', 'Terminated'], true));
         $media = $data['media']->groupBy('refund_request_id');
-        $refunds = $data['refunds']->each(fn ($r) => $r->setRelation('media', $media[$r->id] ?? new EloquentCollection()))->keyBy('order_id');
+        $refunds = $data['refunds']->each(fn ($r) => $r->setRelation('media', $media[$r->id] ?? new EloquentCollection))->keyBy('order_id');
         $items = $data['items']->groupBy('order_id');
         $orders = $data['orders']->each(function ($o) use ($items, $refunds) {
-            $o->setRelation('items', $items[$o->id] ?? new EloquentCollection());
+            $o->setRelation('items', $items[$o->id] ?? new EloquentCollection);
             $o->setRelation('refundRequest', $refunds[$o->id] ?? null);
         });
         $reports = $data['reports'];
         $names = $all->pluck('name', 'id');
         $people = $data['people'];
+        $identities = $data['identities']->keyBy('user_id');
         $personName = $people->pluck('name', 'id');
+        $today = today();
+        $nearExpiryThrough = $today->copy()->addDays(Crop::NEAR_EXPIRY_DAYS);
+        $isNearExpiryDate = static fn ($date): bool => $date !== null && $date->greaterThanOrEqualTo($today) && $date->lessThanOrEqualTo($nearExpiryThrough);
         // Counts for every organization and buyer, rather than a few queries per record.
         self::$counts = [
             'names' => $names,
@@ -110,6 +118,7 @@ class AppState
             'addresses' => $data['addresses']->groupBy('user_id'),
             // Organizations whose representative is suspended can't sell for now.
             'suspendedReps' => $people->where('role', 'Representative')->where('status', 'Suspended')->pluck('organization_id')->flip()->map(fn () => true),
+            'identities' => $identities,
         ];
 
         return [
@@ -121,14 +130,21 @@ class AppState
             'crops' => $data['crops']->map(fn ($c) => array_filter([
                 'id' => $c->id, 'name' => $c->name, 'organization' => $names[$c->organization_id] ?? '', 'image' => Photos::url($c->image), 'price' => $c->price,
                 'unit' => $c->unit, 'category' => $c->category, 'stock' => $c->stock, 'status' => $c->status,
-                'harvested' => $c->harvested_on->toDateString(), 'shelfLife' => $c->shelf_life,
+                'harvested' => $c->harvested_on->toDateString(), 'shelfLife' => $c->shelf_life, 'bestBefore' => $c->bestBefore()->toDateString(),
                 'removalReason' => ($admin || $c->organization_id === $ownOrg) ? $c->removal_reason : null,
             ], fn ($value) => $value !== null))->values(),
             'orders' => $orders->sortByDesc(fn ($o) => [$o->placed_on->toDateString(), (int) substr($o->id, 8)])->map(fn ($o) => array_filter([
                 'id' => $o->id, 'customer' => $personName[$o->user_id] ?? '', 'organization' => $names[$o->organization_id] ?? '', 'crop' => $o->crop,
+                'isMyOrder' => $viewer && $o->user_id === $viewer->id ? true : null,
                 'image' => Photos::url($o->image), 'quantity' => $o->quantity, 'total' => $o->total, 'date' => $o->placed_on->toDateString(),
-                'status' => $o->status, 'payment' => $o->payment,
-                'items' => $o->items->isEmpty() ? null : $o->items->map(fn ($i) => ['crop' => $i->crop_id, 'name' => $i->name, 'quantity' => $i->quantity, 'unit' => $i->unit, 'price' => $i->price])->values(),
+                'status' => $o->status, 'payment' => $o->payment, 'subtotal' => (int) $o->subtotal, 'logisticsFee' => (int) $o->logistics_fee,
+                'nearExpiry' => (bool) $o->near_expiry || ($o->status === 'Pending' && $o->items->contains(fn ($i) => $isNearExpiryDate($i->best_before_on))),
+                'nearExpiryAcknowledgedAt' => $o->near_expiry_acknowledged_at?->toIso8601String(),
+                'items' => $o->items->isEmpty() ? null : $o->items->map(fn ($i) => array_filter([
+                    'crop' => $i->crop_id, 'name' => $i->name, 'quantity' => $i->quantity, 'unit' => $i->unit, 'price' => $i->price,
+                    'bestBefore' => $i->best_before_on?->toDateString(),
+                    'nearExpiry' => (bool) $i->near_expiry || ($o->status === 'Pending' && $isNearExpiryDate($i->best_before_on)),
+                ], fn ($v) => $v !== null))->values(),
                 'address' => $o->address, 'phone' => $o->phone, 'method' => $o->method, 'note' => $o->note,
                 'checkout' => $viewer && $o->user_id === $viewer->id ? $o->checkout_session : null, 'paymentRef' => $o->payment_ref,
                 'lat' => $o->lat, 'lng' => $o->lng, 'paidAt' => $o->paid_at?->toIso8601String(), 'deliveredAt' => $o->delivered_at?->toIso8601String(),
@@ -213,6 +229,7 @@ class AppState
 
         return array_filter([
             'name' => $o->name, 'region' => $o->region(), 'crop' => $o->crop, 'image' => Photos::url($o->image), 'listings' => 0, 'status' => $o->status,
+            'logisticsFee' => (int) $o->logistics_fee,
             'representative' => $o->representative, 'applied' => $o->applied_on->toDateString(), 'members' => $members,
             'completedOrders' => (int) (self::$counts['completed'][$o->id] ?? 0),
             'stopped' => $o->status === 'Active' && (self::$counts['suspendedReps'][$o->id] ?? false) ?: null,
@@ -230,10 +247,22 @@ class AppState
     private static function account(User $u, ?User $viewer): array
     {
         $look = ['avatar' => Photos::url($u->avatar), 'banner' => Photos::url($u->banner), 'bannerX' => $u->banner_x, 'bannerY' => $u->banner_y];
-        $base = ['name' => $u->name, 'role' => $u->role, 'organization' => $u->organization_id ? (self::$counts['names'][$u->organization_id] ?? null) : null, 'status' => $u->status];
+        $base = [
+            'name' => $u->name, 'role' => $u->role, 'roles' => $u->roles ?? [], 'verificationStatus' => $u->verification_status,
+            'organization' => $u->organization_id ? (self::$counts['names'][$u->organization_id] ?? null) : null, 'status' => $u->status,
+        ];
         if ($viewer && ($viewer->isAdmin() || $viewer->id === $u->id)) {
+            $identity = self::$counts['identities'][$u->id] ?? null;
+
             return array_filter($base + $look + [
                 'email' => $u->email, 'joined' => $u->joined_on->toDateString(), 'lastActive' => $u->last_active_on->toDateString(),
+                'firstName' => $u->first_name, 'middleInitial' => $u->middle_initial, 'lastName' => $u->last_name,
+                'emailVerified' => $u->email_verified_at !== null,
+                'identitySubmitted' => $identity !== null,
+                'verificationReason' => $u->verification_decision_reason,
+                'verificationDocumentId' => $viewer->isAdmin() ? $identity?->id : null,
+                'verificationDocumentName' => $viewer->isAdmin() ? $identity?->original_name : null,
+                'verificationDocumentType' => $viewer->isAdmin() ? $identity?->id_type : null,
                 'note' => $u->note, 'suspensionReason' => $u->suspension_reason, 'phone' => $u->phone, 'privacy' => $u->privacySettings(),
                 // Their saved delivery addresses for themself; administrators see the default one.
                 'addresses' => $viewer->id === $u->id && $u->isBuyer() ? self::addressesOf($u)->map(fn ($a) => $a->forPage())->values() : null,
@@ -262,7 +291,7 @@ class AppState
             'growers' => $growers ? $orders->pluck('organization_id')->unique()->filter(fn ($id) => isset($public[$id]))->map(fn ($id) => $public[$id])->values() : null];
     }
 
-    private static function addressesOf(User $u): \Illuminate\Support\Collection
+    private static function addressesOf(User $u): Collection
     {
         return self::$counts['addresses'][$u->id] ?? collect();
     }

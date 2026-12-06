@@ -29,7 +29,7 @@ The hosted demo login keeps the shared starter password for the buyer, represent
 | `jessa@example.com` | Suspended buyer: can't sign in |
 | `joel@example.com`, `edna@example.com` | Representatives of organizations waiting for approval: can sign in once an administrator approves them |
 
-New buyers can sign up and shop right away. New organizations apply on the sign-up page and appear under the admin's **Applications**.
+New accounts verify their email and submit a government ID for administrator review before ordering. Existing buyer and seller accounts without an identity document keep access to their account but must submit an ID from **Settings** before ordering or managing listings. Buyers can apply to sell from the same signed-in account; new seller applications appear under the admin's **Applications**.
 
 ## Pages
 
@@ -38,8 +38,8 @@ New buyers can sign up and shop right away. New organizations apply on the sign-
 | `index.html` | Everyone | Homepage |
 | `login.html` | Everyone | Sign in, create a buyer account, or apply as a farmer organization |
 | `consumer.html` | Buyers (guests can browse) | Shop with filters, cart and checkout, orders, saved harvests, growers, payments, profile |
-| `organization.html` | Organization representatives | Incoming orders, crop listings, ratings and feedback, member farmers, payments, profile |
-| `admin.html` | Administrators | Account management, activity log, user reports, organization applications and site health only |
+| `organization.html` | Organization representatives | Incoming orders, approved crop listings, reports, ratings and feedback, member farmers, payments, profile |
+| `admin.html` | Administrators | Account and ID verification, listing approval, transactions, fraud watch, activity logs, reports, organization applications and site health |
 
 ## What works
 
@@ -100,3 +100,13 @@ Crop type, price per unit (minimum and maximum), harvest time (last 3, 7 or 30 d
 ## Credits
 
 Image, video, font and map credits are in `CREDITS.md` and `PHOTO-CREDITS.md`.
+
+
+## Account, order and review improvements
+
+- Accounts keep First Name, Middle Initial and Last Name separately and display them consistently. One verified account can hold both Buyer and Seller roles.
+- Registration sends a time-limited email code and stores submitted government ID documents privately. Administrators review IDs as Pending, Verified or Rejected; duplicate ID numbers are checked before acceptance. Buyers and sellers can submit a missing ID or correct and resubmit a rejected ID. Email delivery must be configured for registration and code resend.
+- Buyers see the seller-provided logistics fee before checkout, receive an itemized receipt without a PAID stamp, and can follow order status, history and delivery notifications. Expired crops are blocked by the server at cart and checkout.
+- Near-expiry orders alert the buyer and seller. The seller must review the item dates before confirming. Sellers also see low-stock, near-expiry and expired-stock notices, and set a flat logistics fee per order.
+- New crop listings wait for administrator approval. Sellers can revise rejected listings and send them for review again.
+- Organization reports provide filtered order history, sales, inventory and near-expiry previews with Excel and PDF exports. Administrators can review IDs and listings, monitor transactions and fraud signals, and inspect account activity.

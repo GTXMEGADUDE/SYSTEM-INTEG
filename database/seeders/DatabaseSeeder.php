@@ -8,8 +8,8 @@ use App\Models\Crop;
 use App\Models\Feedback;
 use App\Models\Member;
 use App\Models\Order;
-use App\Models\Organization;
 use App\Models\OrderItem;
+use App\Models\Organization;
 use App\Models\RefundRequest;
 use App\Models\Report;
 use App\Models\User;
@@ -68,8 +68,25 @@ class DatabaseSeeder extends Seeder
         ];
         $user = [];
         foreach ($accounts as [$name, $email, $role, $organization, $joined, $active, $status, $phone, $address, $note]) {
+            $nameParts = preg_split('/\s+/', trim($name), -1, PREG_SPLIT_NO_EMPTY) ?: [];
+            $firstName = array_shift($nameParts) ?? '';
+            $lastName = count($nameParts) ? array_pop($nameParts) : '';
+            $middleInitial = $nameParts ? mb_substr(array_shift($nameParts), 0, 1) : null;
+            $formattedName = trim(implode(' ', array_filter([
+                $firstName,
+                $middleInitial ? $middleInitial.'.' : null,
+                $lastName,
+            ])));
+            $roles = match ($role) {
+                'Administrator' => ['admin'],
+                'Representative' => ['buyer', 'seller'],
+                default => ['buyer'],
+            };
             $user[$name] = User::create([
-                'name' => $name, 'email' => $email, 'password' => $password, 'role' => $role,
+                'name' => $formattedName, 'first_name' => $firstName, 'middle_initial' => $middleInitial,
+                'last_name' => $lastName, 'email' => $email, 'password' => $password, 'role' => $role,
+                'roles' => $roles, 'email_verified_at' => now(),
+                'verification_status' => $role === 'Administrator' ? 'Verified' : 'Pending',
                 'organization_id' => $organization ? $org[$organization] : null, 'status' => $status,
                 'phone' => $phone, 'note' => $note, 'joined_on' => $ago($joined), 'last_active_on' => $ago($active),
             ])->id;

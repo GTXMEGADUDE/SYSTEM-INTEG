@@ -21,11 +21,14 @@ Route::prefix('api')->group(function () {
     Route::get('/state', [AuthController::class, 'state']);
     Route::post('/login', [AuthController::class, 'login'])->middleware('throttle:auth-login');
     Route::post('/register', [AuthController::class, 'register'])->middleware('throttle:5,1');
+    Route::post('/email/verify', [AuthController::class, 'verifyEmail'])->middleware('throttle:10,1');
+    Route::post('/email/resend-code', [AuthController::class, 'resendEmailCode'])->middleware('throttle:3,1');
     Route::post('/password/forgot', [AuthController::class, 'forgotPassword'])->middleware('throttle:5,1');
     Route::post('/password/reset', [AuthController::class, 'resetPassword'])->middleware('throttle:10,1');
     Route::post('/logout', [AuthController::class, 'logout']);
     // A file attached to an organization's application (administrators only).
     Route::get('/documents/{id}', [AuthController::class, 'document'])->whereNumber('id')->middleware('throttle:60,1');
+    Route::get('/verification-documents/{id}', [AuthController::class, 'verificationDocument'])->whereNumber('id')->middleware('throttle:60,1');
     // A photo or video attached to a refund request (the buyer, the organization and administrators).
     Route::get('/refund-media/{id}', [ReceiptController::class, 'media'])->whereNumber('id')->middleware('throttle:60,1');
     // Every change: cart, checkout, orders, listings, members, reviews, reports, warnings, accounts, photos.

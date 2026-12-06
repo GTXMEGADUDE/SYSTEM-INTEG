@@ -70,23 +70,23 @@ class Documents
     private static function samplePdf(string $title, array $lines): string
     {
         $text = fn (string $s) => '('.str_replace(['\\', '(', ')'], ['\\\\', '\\(', '\\)'], iconv('UTF-8', 'CP1252//TRANSLIT', $s) ?: '').')';
-        $body = "q 0.88 g BT /F2 110 Tf 0.766 0.643 -0.643 0.766 150 230 Tm ".$text('SAMPLE')." Tj ET Q\n"
+        $body = 'q 0.88 g BT /F2 110 Tf 0.766 0.643 -0.643 0.766 150 230 Tm '.$text('SAMPLE')." Tj ET Q\n"
             ."0.75 G 1 w 54 54 504 684 re S\n"
-            ."BT 0.12 0.35 0.18 rg /F2 11 Tf 80 700 Td ".$text('AniBayan · organization application')." Tj ET\n"
-            ."BT 0 g /F2 22 Tf 80 660 Td ".$text($title)." Tj ET\n";
+            .'BT 0.12 0.35 0.18 rg /F2 11 Tf 80 700 Td '.$text('AniBayan · organization application')." Tj ET\n"
+            .'BT 0 g /F2 22 Tf 80 660 Td '.$text($title)." Tj ET\n";
         $y = 620;
         foreach ($lines as $line) {
             $body .= "BT 0 g /F1 12 Tf 80 $y Td ".$text($line)." Tj ET\n";
             $y -= 22;
         }
-        $body .= "BT 0.4 g /F1 9 Tf 80 80 Td ".$text('Sample file from AniBayan’s starting data. Not a real document.')." Tj ET\n";
+        $body .= 'BT 0.4 g /F1 9 Tf 80 80 Td '.$text('Sample file from AniBayan’s starting data. Not a real document.')." Tj ET\n";
         $objects = [
             '<< /Type /Catalog /Pages 2 0 R >>',
             '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
             '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R /F2 5 0 R >> >> /Contents 6 0 R >>',
             '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>',
             '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding >>',
-            '<< /Length '.strlen($body)." >>\nstream\n".$body."endstream",
+            '<< /Length '.strlen($body)." >>\nstream\n".$body.'endstream',
         ];
         $pdf = "%PDF-1.4\n";
         $offsets = [];

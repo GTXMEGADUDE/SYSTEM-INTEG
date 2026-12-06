@@ -5,6 +5,7 @@ namespace App\Models;
 use App\Support\EmailNotifications;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
 use Illuminate\Database\Eloquent\Relations\HasMany;
+use Illuminate\Database\Eloquent\Relations\HasOne;
 use Illuminate\Foundation\Auth\User as Authenticatable;
 use Illuminate\Notifications\Notifiable;
 
@@ -25,6 +26,9 @@ class User extends Authenticatable
             'last_active_on' => 'date:Y-m-d',
             'privacy' => 'array',
             'preferences' => 'array',
+            'roles' => 'array',
+            'email_verified_at' => 'datetime',
+            'email_otp_expires_at' => 'datetime',
             'banner_x' => 'float',
             'banner_y' => 'float',
         ];
@@ -55,12 +59,12 @@ class User extends Authenticatable
 
     public function isBuyer(): bool
     {
-        return $this->role === 'Consumer';
+        return $this->role === 'Consumer' || in_array('buyer', $this->roles ?? [], true);
     }
 
     public function isRepresentative(): bool
     {
-        return $this->role === 'Representative';
+        return $this->role === 'Representative' || ($this->organization_id !== null && in_array('seller', $this->roles ?? [], true));
     }
 
     public function isAdmin(): bool
@@ -72,5 +76,19 @@ class User extends Authenticatable
     public function privacySettings(): array
     {
         return array_merge(['profile' => true, 'reviews' => true, 'city' => true, 'growers' => true], $this->privacy ?? []);
+    }
+
+    public function identityVerification(): HasOne
+    {
+        return $this->hasOne(IdentityVerification::class);
+    }
+
+    public function fullName(): string
+    {
+        return trim(implode(' ', array_filter([
+            $this->first_name,
+            $this->middle_initial ? rtrim($this->middle_initial, '.').'.' : null,
+            $this->last_name,
+        ])));
     }
 }

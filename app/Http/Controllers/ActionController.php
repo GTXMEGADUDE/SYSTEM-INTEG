@@ -7,6 +7,7 @@ use App\Models\Address;
 use App\Models\Crop;
 use App\Models\Feedback;
 use App\Models\HealthRun;
+use App\Models\IdentityVerification;
 use App\Models\Member;
 use App\Models\Order;
 use App\Models\OrderItem;
@@ -15,6 +16,7 @@ use App\Models\RefundRequest;
 use App\Models\Report;
 use App\Models\User;
 use App\Models\Warning;
+use App\Rules\PersonName;
 use App\Support\AppState;
 use App\Support\BarangayDirectory;
 use App\Support\Calapan;
@@ -27,6 +29,7 @@ use App\Support\RefundMediaStore;
 use App\Support\Suspensions;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
+use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\Artisan;
 use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\DB;
@@ -47,9 +50,11 @@ class ActionController extends Controller
         'report.create' => 'reportCreate', 'profile.contact' => 'profileContact', 'privacy' => 'privacy',
         'address.save' => 'addressSave', 'address.remove' => 'addressRemove', 'address.default' => 'addressDefault',
         'order.received' => 'orderReceived', 'refund.request' => 'refundRequest',
+        'identity.submit' => 'identitySubmit', 'identity.resubmit' => 'identityResubmit',
         // Organizations
         'order.advance' => 'orderAdvance', 'order.decline' => 'orderDecline', 'listing.save' => 'listingSave', 'listing.toggle' => 'listingToggle',
         'listing.remove' => 'listingRemove', 'member.add' => 'memberAdd', 'member.confirm' => 'memberConfirm', 'member.remove' => 'memberRemove',
+        'listing.review' => 'listingReview', 'identity.review' => 'identityReview',
         'org.profile' => 'orgProfile', 'refund.accept' => 'refundAccept', 'refund.dispute' => 'refundDispute',
         // Administrators
         'account.suspend' => 'accountSuspend', 'account.reset-password' => 'accountResetPassword', 'application.review' => 'applicationReview',
@@ -64,7 +69,10 @@ class ActionController extends Controller
     private const REPORT_REASONS = ['Short or wrong quantity', 'Poor quality or spoiled', 'Harvest date not as listed', 'Late or no fulfillment', 'Payment or refund problem', 'Other'];
 
     private const PAYMENT_METHODS = ['Cash on delivery', 'GCash', 'GCash or QR Ph', 'Credit or debit card', 'QR Ph'];
+
     private const TERMS_VERSION = '2026-11-27';
+
+    private const POLICIES_VERSION = '2026-11-27';
 
     // A Philippine mobile number: 0917 555 0148 or +63 917 555 0148 (at most 12 digits).
     public const PHONE = '/^(\+63[\s-]?|0)9\d{2}[\s-]?\d{3}[\s-]?\d{4}$/';
@@ -90,10 +98,19 @@ class ActionController extends Controller
         self::refuseUnless($user->isBuyer(), 403, 'Sign in with a buyer account to do this.');
     }
 
+    private function requireVerifiedIdentity(User $user): void
+    {
+        self::refuseUnless($user->verification_status === 'Verified', 403,
+            $user->verification_status === 'Rejected'
+                ? 'Your identity check was rejected. Review the administrator’s note before continuing.'
+                : 'Your account verification is pending. You can continue after an administrator verifies your ID.');
+    }
+
     // The representative's organization, which must be approved and still selling.
     private function myOrg(User $user): Organization
     {
         self::refuseUnless($user->isRepresentative(), 403, 'Only an organization’s representative can do this.');
+        $this->requireVerifiedIdentity($user);
         $org = $user->organization;
         self::refuseUnless($org && $org->status === 'Active', 403, 'Your organization can’t do this right now.');
 
@@ -202,6 +219,7 @@ class ActionController extends Controller
     private function checkout(Request $request, User $user): array
     {
         $this->buyer($user);
+        $this->requireVerifiedIdentity($user);
         $data = $request->validate([
             'address' => 'nullable|integer', 'phone' => ['required', 'regex:'.self::PHONE], 'method' => ['required', Rule::in(self::PAYMENT_METHODS)],
             'terms_version' => ['required', Rule::in([self::TERMS_VERSION])],
@@ -233,32 +251,45 @@ class ActionController extends Controller
         foreach ($lines->groupBy(fn ($l) => $crops[$l->crop_id]->organization_id) as $orgId => $group) {
             $items = $group->map(fn ($l) => ['crop' => $crops[$l->crop_id], 'quantity' => $l->quantity]);
             $first = $items->first();
-            $total = $items->sum(fn ($i) => $i['quantity'] * $i['crop']->price);
+            $subtotal = $items->sum(fn ($i) => $i['quantity'] * $i['crop']->price);
+            $logisticsFee = (int) $first['crop']->organization->logistics_fee;
+            $total = $subtotal + $logisticsFee;
+            $nearExpiry = $items->contains(fn ($i) => $i['crop']->isNearExpiry());
             $order = Order::create([
                 'id' => 'AB-2026-'.$next++, 'user_id' => $user->id, 'organization_id' => $orgId,
                 'crop' => $items->count() === 1 ? $first['crop']->name : $first['crop']->name.' + '.($items->count() - 1).' more',
                 'image' => $first['crop']->image,
                 'quantity' => $items->count() === 1 ? $first['quantity'].' '.$first['crop']->unit : $items->count().' items',
-                'total' => $total, 'placed_on' => today(), 'status' => 'Pending', 'payment' => 'Unpaid',
+                'subtotal' => $subtotal, 'logistics_fee' => $logisticsFee, 'total' => $total, 'near_expiry' => $nearExpiry,
+                'placed_on' => today(), 'status' => 'Pending', 'payment' => 'Unpaid',
                 'address' => $place['text'], 'lat' => $place['lat'], 'lng' => $place['lng'],
                 'phone' => $data['phone'], 'method' => $data['method'], 'note' => $data['note'] ?? '',
                 'terms_version' => $data['terms_version'], 'terms_accepted_at' => now(),
             ]);
             foreach ($items as $item) {
-                OrderItem::create(['order_id' => $order->id, 'crop_id' => $item['crop']->id, 'name' => $item['crop']->name, 'quantity' => $item['quantity'], 'unit' => $item['crop']->unit, 'price' => $item['crop']->price]);
+                OrderItem::create([
+                    'order_id' => $order->id, 'crop_id' => $item['crop']->id, 'name' => $item['crop']->name,
+                    'quantity' => $item['quantity'], 'unit' => $item['crop']->unit, 'price' => $item['crop']->price,
+                    'best_before_on' => $item['crop']->bestBefore()->toDateString(), 'near_expiry' => $item['crop']->isNearExpiry(),
+                ]);
                 $item['crop']->decrement('stock', $item['quantity']);
             }
             Activity::record('order-placed', $user->email, $order->number().' · '.$this->money($total).' · '.$first['crop']->organization->name);
             $orderUrl = url('/anibayan/consumer.html#orders');
-            EmailNotifications::send($user->email, 'AniBayan order placed · '.$order->number(), 'Your order is in',
-                'We received your order and sent it to '.$first['crop']->organization->name.'.',
-                ['Order' => $order->number(), 'Harvest' => $order->crop, 'Total' => $this->money($total), 'Payment' => $order->method],
+            $expiryItems = $items->filter(fn ($i) => $i['crop']->isNearExpiry());
+            $expiryFacts = $expiryItems->mapWithKeys(fn ($i) => [$i['crop']->name.' best before' => $i['crop']->bestBefore()->format('M j, Y')])->all();
+            $expiryNote = $expiryItems->isNotEmpty()
+                ? ' This order includes products close to their best-before dates. Please review the item dates and plan to use them soon.'
+                : '';
+            EmailNotifications::send($user->email, 'AniBayan order placed - '.$order->number(), 'Your order is in',
+                'We received your order and sent it to '.$first['crop']->organization->name.'.'.$expiryNote,
+                ['Order' => $order->number(), 'Harvest' => $order->crop, 'Subtotal' => $this->money($subtotal), 'Logistics fee' => $this->money($logisticsFee), 'Total' => $this->money($total), 'Payment' => $order->method] + $expiryFacts,
                 $orderUrl, 'View my orders');
             $representative = $first['crop']->organization->representativeAccount();
             if ($representative) {
-                EmailNotifications::send($representative->email, 'New AniBayan order · '.$order->number(), 'A buyer placed an order',
-                    $user->name.' placed an order with '.$first['crop']->organization->name.'.',
-                    ['Order' => $order->number(), 'Harvest' => $order->crop, 'Total' => $this->money($total)],
+                EmailNotifications::send($representative->email, $nearExpiry ? 'Action needed: near-expiry order - '.$order->number() : 'New AniBayan order - '.$order->number(), $nearExpiry ? 'Review near-expiry items before confirming' : 'A buyer placed an order',
+                    $user->name.' placed an order with '.$first['crop']->organization->name.'.'.$expiryNote,
+                    ['Order' => $order->number(), 'Harvest' => $order->crop, 'Subtotal' => $this->money($subtotal), 'Logistics fee' => $this->money($logisticsFee), 'Total' => $this->money($total)] + $expiryFacts,
                     url('/anibayan/organization.html#orders'), 'View incoming orders');
             }
             $placed[] = ['id' => $order->id, 'organization' => $first['crop']->organization->name];
@@ -474,10 +505,25 @@ class ActionController extends Controller
 
     private function profileContact(Request $request, User $user): void
     {
-        $this->buyer($user);
-        $data = $request->validate(['phone' => ['required', 'regex:'.self::PHONE]], ['phone.regex' => 'Enter a mobile number like 0917 555 0148.']);
-        $user->update(['phone' => $data['phone']]);
-        Activity::record('profile-updated', $user->email, 'Mobile number');
+        $data = $request->validate([
+            'firstName' => ['required', 'string', 'min:1', 'max:60', new PersonName],
+            'middleInitial' => ['nullable', 'string', 'max:2', 'regex:/^\p{L}\.?$/u'],
+            'lastName' => ['required', 'string', 'min:1', 'max:60', new PersonName],
+            'phone' => ['required', 'regex:'.self::PHONE],
+        ], [
+            'middleInitial.regex' => 'Enter one letter for your middle initial, or leave it blank.',
+            'phone.regex' => 'Enter a mobile number like 0917 555 0148.',
+        ]);
+        $first = PersonName::normalize($data['firstName']);
+        $middle = strtoupper(rtrim(trim((string) ($data['middleInitial'] ?? '')), '.'));
+        $middle = $middle === '' ? null : mb_substr($middle, 0, 1);
+        $last = PersonName::normalize($data['lastName']);
+        $name = trim(implode(' ', array_filter([$first, $middle ? $middle.'.' : null, $last])));
+        $user->update(['first_name' => $first, 'middle_initial' => $middle, 'last_name' => $last, 'name' => $name, 'phone' => $data['phone']]);
+        if ($user->isRepresentative() && $user->organization) {
+            $user->organization->update(['representative' => $name]);
+        }
+        Activity::record('profile-updated', $user->email, 'Name and contact details');
     }
 
     private function privacy(Request $request, User $user): void
@@ -502,6 +548,28 @@ class ActionController extends Controller
     {
         $order = $this->orgOrder($request, $this->myOrg($user));
         $next = Order::NEXT_STEP[$order->status] ?? $this->fail('This order has no next step.');
+        if ($order->status === 'Pending') {
+            $today = today();
+            $items = $order->items;
+            $expired = $items->filter(fn ($item) => $item->best_before_on && $item->best_before_on->isBefore($today));
+            if ($expired->isNotEmpty()) {
+                $this->fail('This order contains products past their best-before date ('.$expired->pluck('name')->unique()->join(', ').'). Decline the order so it is not fulfilled.');
+            }
+            $nearExpiryThrough = $today->copy()->addDays(Crop::NEAR_EXPIRY_DAYS);
+            $nearExpiryItems = $items->filter(fn ($item) => $item->best_before_on
+                && $item->best_before_on->greaterThanOrEqualTo($today)
+                && $item->best_before_on->lessThanOrEqualTo($nearExpiryThrough));
+            foreach ($nearExpiryItems as $item) {
+                $item->update(['near_expiry' => true]);
+            }
+            if ($nearExpiryItems->isNotEmpty()) {
+                $order->near_expiry = true;
+            }
+            if ($order->near_expiry) {
+                self::refuseUnless($request->boolean('acknowledgeNearExpiry'), 422, 'Review the near-expiry products and their best-before dates before confirming this order.');
+                $order->near_expiry_acknowledged_at = now();
+            }
+        }
         $order->moveTo($next[0]);
         Activity::record('order-updated', $user->email, $order->number().' → '.$order->status);
         if ($buyer = $order->user) {
@@ -610,7 +678,7 @@ class ActionController extends Controller
             'stock' => 'required|integer|min:'.($editing ? 0 : 1).'|max:1000000', 'shelfLife' => 'required|integer|min:1|max:365',
             'harvested' => 'required|date_format:Y-m-d|before_or_equal:today', 'image' => 'nullable|string|max:200', 'photo' => 'nullable|string',
         ], ['harvested.before_or_equal' => 'The harvest date can’t be in the future.']);
-        if (today()->diffInDays(\Illuminate\Support\Carbon::parse($data['harvested']), true) > $data['shelfLife']) {
+        if (today()->diffInDays(Carbon::parse($data['harvested']), true) > $data['shelfLife']) {
             $this->fail('This harvest is already past its '.$data['shelfLife'].'-day shelf life, so it can’t be listed.');
         }
         $image = $editing?->image ?? 'vegetable-cutout.png';
@@ -628,6 +696,13 @@ class ActionController extends Controller
         if ($editing) {
             $oldPrice = $editing->price;
             $editing->fill($fields);
+            if ($editing->status === 'Declined') {
+                $editing->status = 'Pending review';
+                $editing->removal_reason = null;
+                $editing->removed_by = null;
+                $editing->removed_at = null;
+                $editing->approved_at = null;
+            }
             if ($editing->stock === 0 && $editing->status === 'Active') {
                 $editing->status = 'Unavailable';
             }
@@ -637,7 +712,7 @@ class ActionController extends Controller
 
             return ['id' => $editing->id, 'name' => $editing->name];
         }
-        $crop = Crop::create(['id' => Crop::nextId('CROP-', 3), 'organization_id' => $org->id, 'status' => 'Active'] + $fields);
+        $crop = Crop::create(['id' => Crop::nextId('CROP-', 3), 'organization_id' => $org->id, 'status' => 'Pending review'] + $fields);
         Activity::record('listing-added', $user->email, $crop->name.' · '.$this->money($crop->price).' /'.$crop->unit);
 
         return ['id' => $crop->id, 'name' => $crop->name];
@@ -647,6 +722,7 @@ class ActionController extends Controller
     {
         $crop = $this->orgCrop($request, $this->myOrg($user));
         $crop = Crop::whereKey($crop->id)->lockForUpdate()->firstOrFail();
+        self::refuseIf(in_array($crop->status, ['Pending review', 'Declined'], true), 422, 'This listing must be edited and submitted for administrator review before it can be published.');
         if ($crop->status === 'Removed') {
             $this->fail('This listing was removed by AniBayan and can’t be published again.');
         }
@@ -687,16 +763,17 @@ class ActionController extends Controller
     {
         $org = $this->myOrg($user);
         $data = $request->validate([
-            'name' => 'required|string|min:3|max:80', 'area' => 'required|numeric|min:0.1|max:500',
+            'name' => ['required', 'string', 'min:3', 'max:80', new PersonName], 'area' => 'required|numeric|min:0.1|max:500',
             'crops' => 'required|string|min:3|max:80', 'applicationMessage' => 'required|string|min:10|max:500',
         ]);
         $message = trim($data['applicationMessage']);
+        $name = PersonName::normalize($data['name']);
         if (mb_strlen($message) < 10) {
             throw ValidationException::withMessages(['applicationMessage' => 'Enter an application message of at least 10 characters.']);
         }
         // Only farmers from the organization's own barangay can be members, so the barangay is always the organization's.
         Member::create([
-            'id' => Member::nextId('MB-', 3), 'organization_id' => $org->id, 'name' => $data['name'], 'place' => $org->barangay,
+            'id' => Member::nextId('MB-', 3), 'organization_id' => $org->id, 'name' => $name, 'place' => $org->barangay,
             'crops' => $data['crops'], 'area' => round($data['area'], 1), 'joined' => (string) today()->year,
             'status' => 'Pending', 'application_message' => $message,
         ]);
@@ -735,9 +812,9 @@ class ActionController extends Controller
         $org = $this->myOrg($user);
         $data = $request->validate([
             'crop' => 'required|string|min:3|max:80', 'barangay' => ['required', Rule::in(BarangayDirectory::names())],
-            'phone' => ['required', 'regex:'.self::PHONE], 'description' => 'nullable|string|max:240',
+            'phone' => ['required', 'regex:'.self::PHONE], 'description' => 'nullable|string|max:240', 'logisticsFee' => 'required|integer|min:0|max:100000',
         ], ['barangay.in' => 'Choose your barangay.', 'phone.regex' => 'Enter a mobile number like 0917 555 0148.']);
-        $org->update(['crop' => $data['crop'], 'barangay' => $data['barangay'], 'phone' => $data['phone'], 'description' => $data['description'] ?? '']);
+        $org->update(['crop' => $data['crop'], 'barangay' => $data['barangay'], 'phone' => $data['phone'], 'description' => $data['description'] ?? '', 'logistics_fee' => $data['logisticsFee']]);
         Activity::record('profile-updated', $user->email, 'Organization profile');
     }
 
@@ -752,6 +829,138 @@ class ActionController extends Controller
         return $account;
     }
 
+    private function listingReview(Request $request, User $admin): array
+    {
+        $this->admin($admin);
+        $data = $request->validate([
+            'id' => 'required|string|max:20', 'decision' => 'required|in:approve,reject',
+            'reason' => 'required_if:decision,reject|nullable|string|min:10|max:500',
+        ]);
+        $crop = Crop::with('organization')->find($data['id']) ?? $this->fail('That listing wasn’t found.', 404);
+        self::refuseUnless($crop->status === 'Pending review', 422, 'This listing has already been reviewed.');
+        if ($data['decision'] === 'approve') {
+            self::refuseUnless($crop->daysLeft() >= 0 && $crop->stock > 0, 422, 'An expired or out-of-stock listing can’t be approved.');
+            $crop->update(['status' => 'Active', 'approved_at' => now(), 'removal_reason' => null]);
+            Activity::record('listing-approved', $admin->email, $crop->id.' · '.$crop->name, $crop->organization->name);
+            $message = $crop->name.' was approved and is now visible to buyers.';
+        } else {
+            $reason = trim((string) $data['reason']);
+            $crop->update(['status' => 'Declined', 'removal_reason' => $reason, 'removed_by' => null, 'removed_at' => null, 'approved_at' => null]);
+            Activity::record('listing-rejected', $admin->email, $crop->id.' · '.$reason, $crop->organization->name);
+            $message = $crop->name.' was not approved. Reason: '.$reason;
+        }
+        if ($seller = $crop->organization->representativeAccount()) {
+            EmailNotifications::send($seller->email, 'AniBayan listing review · '.$crop->name,
+                $data['decision'] === 'approve' ? 'Your listing was approved' : 'Your listing needs changes', $message,
+                ['Listing' => $crop->name, 'Status' => $data['decision'] === 'approve' ? 'Approved' : 'Rejected'],
+                url('/anibayan/organization.html#listings'), 'View listings');
+        }
+
+        return ['status' => $crop->status];
+    }
+
+    private function identityReview(Request $request, User $admin): array
+    {
+        $this->admin($admin);
+        $data = $request->validate([
+            'email' => 'required|email|max:160', 'decision' => 'required|in:Verified,Rejected',
+            'reason' => 'required_if:decision,Rejected|nullable|string|min:10|max:500',
+        ]);
+        $account = User::where('email', strtolower(trim($data['email'])))->first() ?? $this->fail('That account wasn’t found.', 404);
+        $identity = IdentityVerification::where('user_id', $account->id)->first() ?? $this->fail('This account has no identity document to review.', 404);
+        self::refuseUnless($identity->status === 'Pending', 422, 'This identity check has already been reviewed.');
+        $reason = $data['decision'] === 'Rejected' ? trim((string) $data['reason']) : null;
+        $identity->update(['status' => $data['decision'], 'decision_reason' => $reason, 'reviewed_by' => $admin->id, 'reviewed_at' => now()]);
+        $account->update(['verification_status' => $data['decision'], 'verification_decision_reason' => $reason]);
+        Activity::record($data['decision'] === 'Verified' ? 'identity-verified' : 'identity-rejected', $admin->email, $account->name, $account->email);
+        EmailNotifications::send($account->email, 'AniBayan identity verification update',
+            $data['decision'] === 'Verified' ? 'Your account is verified' : 'Your ID needs another look',
+            $data['decision'] === 'Verified'
+                ? 'AniBayan verified your identity. You can now place orders and manage your approved seller account.'
+                : 'AniBayan could not verify the submitted ID. Sign in to review the administrator’s note and contact support to submit corrected details.',
+            ['Status' => $data['decision']] + ($reason ? ['Administrator’s note' => $reason] : []),
+            url('/anibayan/login.html'), 'Open AniBayan');
+
+        return ['status' => $data['decision'], 'reason' => $reason];
+    }
+
+    private function identitySubmit(Request $request, User $user): array
+    {
+        return $this->saveIdentityDocument($request, $user, false);
+    }
+
+    private function identityResubmit(Request $request, User $user): array
+    {
+        return $this->saveIdentityDocument($request, $user, true);
+    }
+
+    private function saveIdentityDocument(Request $request, User $user, bool $resubmission): array
+    {
+        $user = User::whereKey($user->id)->lockForUpdate()->firstOrFail();
+        self::refuseUnless($user->isBuyer() || $user->isRepresentative(), 403, 'Only buyer or seller accounts can submit an identity document.');
+        $identity = IdentityVerification::where('user_id', $user->id)->lockForUpdate()->first();
+        if ($resubmission) {
+            self::refuseUnless($user->verification_status === 'Rejected' && $identity, 422, 'Only a rejected identity check can be resubmitted.');
+        } else {
+            self::refuseUnless($user->verification_status === 'Pending' && ! $identity, 422, 'Your identity document is already submitted or your account is already verified.');
+        }
+        $data = $request->validate([
+            'id_type' => ['required', Rule::in(['Philippine National ID', 'Passport', 'Driver’s license', 'UMID', 'SSS ID', 'PhilHealth ID', 'Voter’s ID', 'Postal ID', 'Other government ID'])],
+            'id_number' => ['required', 'string', 'min:4', 'max:80', function (string $attribute, mixed $value, \Closure $fail) {
+                if (strlen(preg_replace('/[^a-z0-9]/i', '', (string) $value)) < 4) {
+                    $fail('Enter at least four letters or numbers from the ID.');
+                }
+            }],
+            'identity_document' => 'required|file|max:'.Documents::MAX_KB.'|mimetypes:'.implode(',', Documents::MIMES),
+            'sensitive_data_consent' => ['required', Rule::in([self::POLICIES_VERSION])],
+        ]);
+        $normalizedId = preg_replace('/[^a-z0-9]/u', '', mb_strtolower(trim($data['id_number'])));
+        $identityHash = hash_hmac('sha256', $normalizedId, (string) config('app.key'));
+        if (strlen($normalizedId) < 4) {
+            $this->fail('Enter at least four letters or numbers from the ID.');
+        }
+        if (IdentityVerification::where('id_number_hash', $identityHash)->where('user_id', '!=', $user->id)->exists()) {
+            Activity::record('identity-duplicate', $user->email, 'Duplicate identity resubmission');
+            $this->fail('This identity document has already been submitted for another account. Contact AniBayan support if you think this is a mistake.');
+        }
+
+        $file = $request->file('identity_document');
+        $path = 'identity-verifications/'.Str::random(40).'.'.$file->guessExtension();
+        $oldPath = $identity?->path;
+        MediaStorage::putPrivate($path, (string) file_get_contents($file->getRealPath()), $file->getMimeType() ?: 'application/octet-stream');
+        try {
+            $values = [
+                'id_type' => $data['id_type'], 'id_number_hash' => $identityHash, 'name' => $user->name, 'path' => $path,
+                'original_name' => Str::limit(str_replace(["\0", '/', '\\'], ' ', $file->getClientOriginalName()) ?: 'identity-document', 150, ''),
+                'mime' => $file->getMimeType() ?: 'application/octet-stream', 'size' => $file->getSize(), 'status' => 'Pending',
+                'decision_reason' => null, 'reviewed_by' => null, 'reviewed_at' => null,
+            ];
+            if ($identity) {
+                $identity->update($values);
+            } else {
+                $identity = $user->identityVerification()->create($values);
+            }
+            $user->update([
+                'verification_status' => 'Pending', 'verification_decision_reason' => null,
+                'sensitive_data_consent_version' => $data['sensitive_data_consent'], 'sensitive_data_consent_at' => now(),
+            ]);
+        } catch (\Throwable $exception) {
+            MediaStorage::deletePrivate([$path]);
+            throw $exception;
+        }
+        if ($oldPath) {
+            DB::afterCommit(fn () => MediaStorage::deletePrivate([$oldPath]));
+        }
+        Activity::record($resubmission ? 'identity-resubmitted' : 'identity-submitted', $user->email, $resubmission ? 'Updated identity document for review' : 'Identity document submitted for review');
+        EmailNotifications::send($user->email, 'AniBayan identity document received', $resubmission ? 'Your updated ID is being reviewed' : 'Your ID is being reviewed',
+            $resubmission
+                ? 'AniBayan received the identity document you resubmitted. Your account will be updated after an administrator reviews it.'
+                : 'AniBayan received your identity document. Your account will be updated after an administrator reviews it.',
+            ['Status' => 'Pending'], url('/anibayan/consumer.html#settings'), 'View account status');
+
+        return ['status' => 'Pending'];
+    }
+
     private function adminListingRemove(Request $request, User $admin): array
     {
         $this->admin($admin);
@@ -764,7 +973,7 @@ class ActionController extends Controller
         if (mb_strlen($reason) < 10) {
             throw ValidationException::withMessages(['reason' => 'Give a reason of at least 10 characters.']);
         }
-        $crop->update(['status' => 'Removed', 'removal_reason' => $reason, 'removed_by' => $admin->id, 'removed_at' => now()]);
+        $crop->update(['status' => 'Declined', 'removal_reason' => $reason, 'removed_by' => null, 'removed_at' => null, 'approved_at' => null]);
         DB::table('cart_lines')->where('crop_id', $crop->id)->delete();
         DB::table('saved_crops')->where('crop_id', $crop->id)->delete();
         Activity::record('listing-removed', $admin->email, $crop->name.' · '.Str::limit($reason, 200), $crop->organization->name);
@@ -885,8 +1094,9 @@ class ActionController extends Controller
         $cancelled = 0;
         if ($suspend && $account->isBuyer()) {
             $cancelled = Suspensions::buyerSuspended($account, (string) $reason);
-        } elseif ($suspend && $account->isRepresentative() && $account->organization) {
-            $cancelled = Suspensions::organizationStopped($account->organization, 'was suspended', (string) $reason);
+        }
+        if ($suspend && $account->isRepresentative() && $account->organization) {
+            $cancelled += Suspensions::organizationStopped($account->organization, 'was suspended', (string) $reason);
         }
 
         return ['status' => $account->status, 'cancelled' => $cancelled, 'reason' => $reason];

@@ -22,8 +22,11 @@ use Illuminate\Validation\Rule;
 class PaymentController extends Controller
 {
     private const INTENTS = 'https://api.paymongo.com/v1/payment_intents';
+
     private const MIN_AMOUNT_CENTAVOS = 100;
+
     private const MAX_AMOUNT_CENTAVOS = 999_999_999;
+
     private const MAX_ORDERS_PER_PAYMENT = 100;
 
     // QR Ph can be scanned with GCash while keeping the customer on AniBayan. The old GCash value is
@@ -195,6 +198,7 @@ class PaymentController extends Controller
                 $response = $this->safePayMongoRequest(fn () => $this->client()->get($url));
                 if (! $response) {
                     $unverified = true;
+
                     continue;
                 }
                 if ($response->failed()) {
@@ -203,6 +207,7 @@ class PaymentController extends Controller
                         'code' => $response->json('errors.0.code'),
                     ]);
                     $unverified = true;
+
                     continue;
                 }
                 $attributes = $response->json('data.attributes') ?? [];
@@ -221,6 +226,7 @@ class PaymentController extends Controller
                             $pending[] = $order->number();
                         }
                     }
+
                     continue;
                 }
 

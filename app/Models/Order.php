@@ -7,6 +7,7 @@ use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
 use Illuminate\Database\Eloquent\Relations\HasMany;
 use Illuminate\Database\Eloquent\Relations\HasOne;
+use Illuminate\Support\Carbon;
 
 // One buyer's order with one organization. Checkout places one order per organization in the cart.
 class Order extends Model
@@ -28,8 +29,11 @@ class Order extends Model
 
     protected function casts(): array
     {
-        return ['placed_on' => 'date:Y-m-d', 'total' => 'integer', 'lat' => 'float', 'lng' => 'float', 'paid_at' => 'datetime',
-            'delivered_at' => 'datetime', 'received_at' => 'datetime', 'funds_settled_at' => 'datetime'];
+        return [
+            'placed_on' => 'date:Y-m-d', 'total' => 'integer', 'subtotal' => 'integer', 'logistics_fee' => 'integer', 'near_expiry' => 'boolean',
+            'near_expiry_acknowledged_at' => 'datetime', 'lat' => 'float', 'lng' => 'float', 'paid_at' => 'datetime',
+            'delivered_at' => 'datetime', 'received_at' => 'datetime', 'funds_settled_at' => 'datetime',
+        ];
     }
 
     public function user(): BelongsTo
@@ -53,7 +57,7 @@ class Order extends Model
     }
 
     // When the held payment goes to the organization if the buyer neither confirms receipt nor asks for a refund.
-    public function releaseOn(): ?\Illuminate\Support\Carbon
+    public function releaseOn(): ?Carbon
     {
         return $this->delivered_at?->copy()->addDays(self::HOLD_DAYS);
     }

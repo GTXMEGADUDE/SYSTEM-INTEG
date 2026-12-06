@@ -3,7 +3,10 @@
     "name": "system-integ/book-management-system",
     "type": "project",
     "description": "A simple Laravel book management system.",
-    "keywords": ["laravel", "framework"],
+    "keywords": [
+        "laravel",
+        "framework"
+    ],
     "license": "MIT",
     "require": {
         "php": "^8.3",
